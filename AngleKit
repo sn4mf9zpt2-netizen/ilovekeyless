@@ -1,0 +1,503 @@
+-- Angle Kit Auto-Drift (Looped Straight / Optional Slalom)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+pcall(function()
+    GuiService:SetGameplayPausedNotificationEnabled(false)
+end)
+
+local CFG = {
+    CarName = "",
+    Speed = 40,
+    DriftAngle = 40,
+    RampTime = 0.5,
+    LoopLength = 300,
+    Slalom = false,
+    FlipInterval = 1.0,
+    Smoothness = 6,
+    GroundHeight = 0.15,    -- lower = closer to the ground, negative sinks it
+    FacingOffset = 180,
+    WheelSteer = 1,
+    RayOrigin = 2,
+    RayLength = 70,
+}
+
+local vehicle, primary = nil, nil
+local clones = {}
+local cloneFolder = nil
+local isRunning = false
+local traveled = 0
+local rampTimer = 0
+local sideState = 1
+local targetSide = 1
+local flipTimer = 1.0
+local baseU = Vector3.new(1, 0, 0)
+local spawnAnchor = nil
+local lastGroundY = nil
+local lostGroundTime = 0
+local bottomOffset = 1
+local bottomTimer = 0
+local frameCounter = 0
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+---------------------------------------------------------------------
+local function ResolveVehicle()
+    local found
+    local cars = Workspace:FindFirstChild("PlayerCars")
+
+    if cars then
+        local exact = CFG.CarName ~= "" and cars:FindFirstChild(CFG.CarName) or nil
+        if exact and exact:IsA("Model") then
+            found = exact
+        else
+            local target = LocalPlayer.Name:lower()
+            for _, m in ipairs(cars:GetChildren()) do
+                if m:IsA("Model") and m.Name:lower():find(target, 1, true) then
+                    found = m
+                    break
+                end
+            end
+        end
+    end
+
+    if not found then
+        local target = LocalPlayer.Name:lower()
+        for _, m in ipairs(Workspace:GetChildren()) do
+            if m:IsA("Model") and m.Name:lower():find(target, 1, true) then
+                found = m
+                break
+            end
+        end
+    end
+
+    if not found then
+        vehicle, primary = nil, nil
+        return false
+    end
+
+    vehicle = found
+    primary = vehicle.PrimaryPart
+
+    if not primary then
+        for _, part in ipairs(vehicle:GetDescendants()) do
+            if part:IsA("BasePart") then
+                primary = part
+                break
+            end
+        end
+        if primary then
+            vehicle.PrimaryPart = primary
+        end
+    end
+
+    if not primary then
+        vehicle = nil
+        return false
+    end
+
+    rayParams.FilterDescendantsInstances = { vehicle }
+    return true
+end
+
+ResolveVehicle()
+
+---------------------------------------------------------------------
+local function RotateY(v, a)
+    local c, s = math.cos(a), math.sin(a)
+    return Vector3.new(v.X * c + v.Z * s, 0, -v.X * s + v.Z * c)
+end
+
+local function Flat(v)
+    local f = Vector3.new(v.X, 0, v.Z)
+    if f.Magnitude < 0.001 then return Vector3.new(0, 0, -1) end
+    return f.Unit
+end
+
+---------------------------------------------------------------------
+local function FixNotifPosition()
+    local roots = {}
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and coreGui then
+        table.insert(roots, coreGui)
+    end
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if playerGui then
+        table.insert(roots, playerGui)
+    end
+
+    for _, root in ipairs(roots) do
+        for _, gui in ipairs(root:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Name:lower():find("notification") then
+                local list = gui:FindFirstChildOfClass("UIListLayout")
+                if list then
+                    list.HorizontalAlignment = Enum.HorizontalAlignment.Left
+                    list.VerticalAlignment = Enum.VerticalAlignment.Bottom
+                end
+                local pad = gui:FindFirstChildOfClass("UIPadding")
+                if pad then
+                    pad.PaddingRight = UDim.new(0, 0)
+                    pad.PaddingLeft = UDim.new(0, 20)
+                    pad.PaddingBottom = UDim.new(0, 20)
+                end
+            end
+        end
+    end
+end
+
+local UI = nil
+
+local function Notify(title, description, icon, duration)
+    if not UI then return end
+    pcall(function()
+        UI:CreateNotification({
+            Title = title,
+            Description = description,
+            Icon = icon or "badge-info",
+            Theme = "Dark",
+            Duration = duration or 3,
+        })
+    end)
+    task.defer(FixNotifPosition)
+    task.delay(0.1, FixNotifPosition)
+end
+
+---------------------------------------------------------------------
+local function ClearClones()
+    for _, c in ipairs(clones) do
+        if c.part then
+            c.part:Destroy()
+        end
+        if c.orig and c.orig.Parent then
+            c.orig.Transparency = c.origTransparency
+        end
+    end
+    clones = {}
+    if cloneFolder then
+        cloneFolder:Destroy()
+        cloneFolder = nil
+    end
+end
+
+local function BuildClones()
+    ClearClones()
+    if not primary then return end
+
+    cloneFolder = Instance.new("Folder")
+    cloneFolder.Name = "AutoDriftWheels"
+    cloneFolder.Parent = Workspace
+
+    local frontDir = RotateY(Vector3.new(0, 0, -1), math.rad(CFG.FacingOffset))
+    local inv = primary.CFrame:Inverse()
+
+    for _, part in ipairs(vehicle:GetDescendants()) do
+        if part:IsA("BasePart") and part ~= primary then
+            local n = part.Name:lower()
+            if n:find("wheel") or n:find("tyre") or n:find("tire") or n:find("rim") then
+                if (inv * part.Position):Dot(frontDir) > 0.2 then
+                    local ok, clone = pcall(function()
+                        return part:Clone()
+                    end)
+                    if ok and clone then
+                        clone.Anchored = true
+                        clone.CanCollide = false
+                        clone.CanTouch = false
+                        clone.CanQuery = false
+                        clone.Massless = true
+                        clone.Parent = cloneFolder
+
+                        table.insert(clones, {
+                            orig = part,
+                            origTransparency = part.Transparency,
+                            part = clone,
+                            offset = inv * part.CFrame,
+                        })
+
+                        part.Transparency = 1
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function UpdateClones(angle)
+    if #clones == 0 or not primary then return end
+    local base = primary.CFrame
+
+    for _, c in ipairs(clones) do
+        if c.orig.Parent and c.part.Parent then
+            c.part.CFrame = base * c.offset * CFrame.Angles(0, angle, 0)
+        end
+    end
+end
+
+local function ApplyDelta(deltaCFrame)
+    vehicle:PivotTo(deltaCFrame * vehicle:GetPivot())
+end
+
+local function CaptureAnchor()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    spawnAnchor = hrp.Position
+    baseU = Flat(hrp.CFrame.LookVector)
+    return true
+end
+
+local function UpdateBottomOffset()
+    if not vehicle or not primary then return end
+    local ok, bbCFrame, bbSize = pcall(function()
+        return vehicle:GetBoundingBox()
+    end)
+    if ok and bbCFrame and bbSize then
+        local bottom = bbCFrame.Position.Y - bbSize.Y / 2
+        bottomOffset = math.clamp(primary.Position.Y - bottom, 0, 12)
+    end
+end
+
+local function GroundAt(x, z)
+    local origin = Vector3.new(x, primary.Position.Y + CFG.RayOrigin, z)
+    local hit = Workspace:Raycast(origin, Vector3.new(0, -(CFG.RayOrigin + CFG.RayLength), 0), rayParams)
+    if not hit then return nil end
+    return hit.Position.Y + bottomOffset + CFG.GroundHeight
+end
+
+local function PathPoint()
+    return spawnAnchor + baseU * traveled
+end
+
+local function SnapToStart(rebuildSlip)
+    if not spawnAnchor or not primary or not primary.Parent then return end
+
+    traveled = 0
+    flipTimer = CFG.FlipInterval
+    if rebuildSlip then
+        sideState = 1
+        targetSide = 1
+    end
+
+    UpdateBottomOffset()
+
+    local point = PathPoint()
+    local groundY = GroundAt(point.X, point.Z) or (spawnAnchor.Y + bottomOffset + CFG.GroundHeight)
+
+    local nose = RotateY(baseU, math.rad(CFG.DriftAngle) * sideState)
+    nose = RotateY(nose, math.rad(CFG.FacingOffset))
+
+    local pos = Vector3.new(point.X, groundY, point.Z)
+    ApplyDelta(CFrame.lookAt(pos, pos + nose) * primary.CFrame:Inverse())
+
+    primary.AssemblyLinearVelocity = Vector3.zero
+    primary.AssemblyAngularVelocity = Vector3.zero
+    lastGroundY = groundY
+    lostGroundTime = 0
+end
+
+---------------------------------------------------------------------
+local function StartAutoDrift()
+    if isRunning then return end
+    if not vehicle or not primary or not vehicle.Parent then
+        if not ResolveVehicle() then
+            Notify("No Vehicle", "Respawn your car or set CarName.", "alert-triangle", 4)
+            return
+        end
+    end
+
+    if not spawnAnchor then CaptureAnchor() end
+    if not spawnAnchor then
+        Notify("No Spawn Point", "Press Set Spawn Point first.", "alert-triangle", 4)
+        return
+    end
+
+    isRunning = true
+    lostGroundTime, bottomTimer, frameCounter = 0, 0, 0
+    rampTimer = CFG.RampTime
+    flipTimer = CFG.FlipInterval
+    targetSide = 1
+    sideState = 1
+    UpdateBottomOffset()
+    BuildClones()
+    SnapToStart(false)
+
+    task.spawn(function()
+        while isRunning do
+            local rawDt = RunService.Heartbeat:Wait()
+            if not isRunning then break end
+            local dt = math.min(rawDt, 1 / 30)
+
+            if not vehicle or not vehicle.Parent or not primary or not primary.Parent then
+                if not ResolveVehicle() then
+                    task.wait(0.25)
+                    continue
+                end
+            end
+
+            local ok, err = pcall(function()
+                frameCounter = frameCounter + 1
+
+                bottomTimer = bottomTimer + dt
+                if bottomTimer > 1 then
+                    bottomTimer = 0
+                    UpdateBottomOffset()
+                end
+
+                traveled = traveled + CFG.Speed * dt
+                if traveled >= CFG.LoopLength then
+                    traveled = traveled - CFG.LoopLength
+                end
+
+                local point = PathPoint()
+
+                local gy
+                if frameCounter % 3 == 0 then
+                    gy = GroundAt(point.X, point.Z)
+                    if gy then
+                        lastGroundY = gy
+                        lostGroundTime = 0
+                    else
+                        lostGroundTime = lostGroundTime + dt * 3
+                    end
+                end
+                local groundY = lastGroundY or primary.Position.Y
+
+                if CFG.Slalom then
+                    flipTimer = flipTimer - dt
+                    if flipTimer <= 0 then
+                        flipTimer = CFG.FlipInterval
+                        targetSide = -targetSide
+                    end
+                else
+                    targetSide = 1
+                end
+                sideState = math.lerp(sideState, targetSide, math.clamp(dt * CFG.Smoothness, 0, 1))
+
+                if rampTimer > 0 then
+                    rampTimer = rampTimer - dt
+                end
+                local ramp = 1
+                if CFG.RampTime > 0 and rampTimer > 0 then
+                    ramp = 1 - (rampTimer / CFG.RampTime)
+                end
+
+                local slip = math.rad(CFG.DriftAngle) * ramp * sideState
+
+                local heading = RotateY(baseU, slip)
+                heading = RotateY(heading, math.rad(CFG.FacingOffset))
+
+                local finalPos = Vector3.new(point.X, groundY, point.Z)
+                local targetCFrame = CFrame.lookAt(finalPos, finalPos + heading, Vector3.new(0, 1, 0))
+
+                ApplyDelta(targetCFrame * primary.CFrame:Inverse())
+
+                UpdateClones(-slip * CFG.WheelSteer)
+
+                local v = baseU * CFG.Speed
+                primary.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+
+                if lostGroundTime > 0.8 then
+                    SnapToStart(false)
+                end
+            end)
+
+            if not ok then
+                task.wait(0.1)
+            end
+        end
+    end)
+end
+
+local function StopAutoDrift()
+    isRunning = false
+    ClearClones()
+    if primary and primary.Parent then
+        primary.AssemblyLinearVelocity = Vector3.zero
+        primary.AssemblyAngularVelocity = Vector3.zero
+    end
+end
+
+local function ResetPosition()
+    if not vehicle or not primary or not primary.Parent then
+        if not ResolveVehicle() then return end
+    end
+    StopAutoDrift()
+    if not spawnAnchor then CaptureAnchor() end
+    if not spawnAnchor then return end
+    SnapToStart(true)
+end
+
+---------------------------------------------------------------------
+local VanixiaUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Thuan6565/Vanixian-UI-Library/refs/heads/main/VanixiaUI.lua"))()
+
+UI = VanixiaUI
+
+local Window = VanixiaUI:CreateWindow({
+    Title = "Auto-Drift",
+    Author = "by DeepHat",
+    Size = UDim2.fromOffset(340, 370),
+    ToggleKey = Enum.KeyCode.K,
+    Color = "Yellow"
+})
+
+local MainTab = Window:CreateTab("Drift", "car")
+
+MainTab:CreateToggle("Enable", function(state)
+    if state then
+        StartAutoDrift()
+        Notify("Auto-Drift Enabled", "Looping sideways at " .. CFG.Speed .. " studs/s.", "car", 3)
+    else
+        StopAutoDrift()
+        Notify("Auto-Drift Disabled", "Manual control restored.", "car", 3)
+    end
+end)
+
+MainTab:CreateToggle("Slalom", function(state)
+    CFG.Slalom = state
+    flipTimer = CFG.FlipInterval
+    Notify(state and "Slalom On" or "Slalom Off", state and "Sides swap every " .. CFG.FlipInterval .. "s." or "One held side.", "shuffle", 3)
+end, CFG.Slalom)
+
+MainTab:CreateSlider("Ground Height", -100, 100, CFG.GroundHeight, function(value)
+    CFG.GroundHeight = value
+end)
+
+MainTab:CreateSlider("Speed", 10, 100, CFG.Speed, function(value)
+    CFG.Speed = value
+end)
+
+MainTab:CreateSlider("Drift Angle", 10, 50, CFG.DriftAngle, function(value)
+    CFG.DriftAngle = value
+end)
+
+MainTab:CreateSlider("Flip Interval", 0.5, 2, CFG.FlipInterval, function(value)
+    CFG.FlipInterval = value
+end)
+
+MainTab:CreateSlider("Smoothness", 0.5, 20, CFG.Smoothness, function(value)
+    CFG.Smoothness = value
+end)
+
+MainTab:CreateSlider("Loop Length", 60, 500, CFG.LoopLength, function(value)
+    CFG.LoopLength = value
+end)
+
+MainTab:CreateButton("Set Spawn Point", function()
+    if CaptureAnchor() then
+        Notify("Spawn Point Set", "Run starts here.", "map-pin", 3)
+    else
+        Notify("Spawn Failed", "Character not loaded.", "alert-triangle", 3)
+    end
+end)
+
+MainTab:CreateButton("Reset", function()
+    ResetPosition()
+    Notify("Reset", "Car returned to the start.", "refresh-cw", 3)
+end)
