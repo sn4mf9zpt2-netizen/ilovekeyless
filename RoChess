@@ -15,11 +15,10 @@ local CONFIG = {
     noise       = 0.05,
     blunder     = 0.02,
     pressure    = 0,
+    confirm     = 2,
     clockAware  = true,
-    premoveMargin = 200,
     hints       = true,
     autoplay    = false,
-    premove     = false,
     randomize   = true,
     minDelay    = 0.5,
     maxDelay    = 1.5,
@@ -43,7 +42,7 @@ local IDS = { from = "v-hint-from", to = "v-hint-to", arrow = "v-hint-arrow" }
 
 local state = {
     running = true, busy = false, board = nil, doneFen = nil, move = nil,
-    errAt = 0, spaceTried = false, premove = nil, premoveBusy = false, lastSay = nil,
+    errAt = 0, spaceTried = false, lastSay = nil, gen = 0, token = 0,
 }
 
 local function idxOf(name, useSq)
@@ -88,6 +87,24 @@ local function botThink(session, cancelled, budget)
         { cancelled = cancelled, noBook = not CONFIG.book, pressure = CONFIG.pressure })
     if ok and type(uci) == "string" then return uci, info end
     return nil, nil, (not ok) and uci or nil
+end
+
+-- repeat until two consecutive searches agree
+local function searchStable(session, fen, gen)
+    local passes = math.max(1, math.floor(CONFIG.confirm))
+    local prev, lastMove, lastInfo
+
+    for attempt = 1, passes do
+        local budget = attempt == 1 and nil or math.max(0.25, budgetFor(session) * 0.5)
+        local move, info, err = botThink(session, function()
+            return App.session ~= session or session.engine:getFen() ~= fen or state.gen ~= gen
+        end, budget)
+        if not move then return nil, nil, err end
+        if passes == 1 or prev == move then return move, info, nil, true end
+        prev, lastMove, lastInfo = move, move, info
+    end
+
+    return lastMove, lastInfo, nil, false
 end
 
 local function say(text)
@@ -170,40 +187,12 @@ local function fire(session, fen, uci)
     end
 end
 
-local function schedulePlay(session, fen, uci)
+local function schedulePlay(session, fen, uci, token)
     task.wait(delayFor())
+    if state.token ~= token or state.move ~= uci then return end
     if App.session ~= session or not session.engine then return end
     if session.engine:getFen() ~= fen or not session:isMyTurn() then return end
     fire(session, fen, uci)
-end
-
-local function buildPremove(session, fen)
-    local reply = botThink(session, function()
-        return App.session ~= session or session:isMyTurn()
-    end, 0.8)
-    if not reply then return end
-
-    local pos = Engine.new(fen)
-    local mv = pos:moveFromUci(reply)
-    if not mv or mv == 0 then return end
-
-    local ucis = table.clone(session.ucis or {})
-    ucis[#ucis + 1] = reply
-
-    local ok, mine = pcall(Bot.think, session.startFen or Engine.START_FEN, ucis, {
-        rating = CONFIG.rating, depth = CONFIG.depth, time = 0.8,
-        noise = CONFIG.noise, blunder = CONFIG.blunder, noBook = not CONFIG.book,
-    }, { noBook = not CONFIG.book, pressure = CONFIG.pressure })
-    if not ok or type(mine) ~= "string" then return end
-
-    local lossOk, loss = pcall(Bot.materialLoss, session.startFen or Engine.START_FEN, ucis, mine)
-    if lossOk and type(loss) == "number" and math.abs(loss) > CONFIG.premoveMargin then
-        say("Premove skipped: " .. mine)
-        return
-    end
-
-    state.premove = mine
-    say("Premove: " .. mine)
 end
 
 local function cycle()
@@ -215,13 +204,14 @@ local function cycle()
         state.board = App.board
         clearHints()
         pcall(Bot.clearTT)
-        state.doneFen, state.move, state.premove = nil, nil, nil
+        state.doneFen, state.move = nil, nil
+        state.gen = state.gen + 1
+        state.token = state.token + 1
     end
     if not state.board then return end
 
     if session.over then
         clearHints()
-        state.premove = nil
         say("Game over")
         return
     end
@@ -236,17 +226,7 @@ local function cycle()
 
     if not session:isMyTurn() then
         if CONFIG.clearIdle then clearHints() end
-        if CONFIG.premove and CONFIG.autoplay and not state.premove and not state.premoveBusy then
-            state.premoveBusy = true
-            say("Predicting")
-            task.spawn(function()
-                local ok, err = pcall(buildPremove, session, fen)
-                state.premoveBusy = false
-                if not ok then warn("[chess] premove " .. tostring(err)) end
-            end)
-        elseif not state.premove then
-            say("Waiting")
-        end
+        say("Waiting")
         return
     end
 
@@ -261,41 +241,35 @@ local function cycle()
 
     state.doneFen = fen
     state.move = nil
-
-    if CONFIG.premove and CONFIG.autoplay and state.premove then
-        local pm = state.premove
-        state.premove = nil
-        local mv = session.engine:moveFromUci(pm)
-        if mv and mv ~= 0 then
-            state.move = pm
-            say("Premove " .. pm)
-            if CONFIG.hints then draw(pm) end
-            task.spawn(fire, session, fen, pm)
-            return
-        end
-    end
-    state.premove = nil
+    state.gen = state.gen + 1
+    state.token = state.token + 1
+    local gen = state.gen
 
     state.busy = true
-    local move, info, err = botThink(session, function()
-        return App.session ~= session or session.engine:getFen() ~= fen
-    end)
+    say("Searching")
+    local move, info, err, stable = searchStable(session, fen, gen)
     state.busy = false
 
     if not move then
         if err then say("Engine error: " .. tostring(err)) end
         return
     end
+    if state.gen ~= gen then return end
     if App.session ~= session or session.engine:getFen() ~= fen then return end
 
     state.move = move
+    state.token = state.token + 1
+    local token = state.token
+
+    local line = move
     if info and info.score then
-        say(string.format("%s  (%+.2f)  d%d  %dn", move, info.score / 100, info.depth or 0, info.nodes or 0))
-    else
-        say(move)
+        line = string.format("%s  (%+.2f)  d%d  %dn", move, info.score / 100, info.depth or 0, info.nodes or 0)
     end
+    if not stable then line = line .. "  ?" end
+    say(line)
+
     if CONFIG.hints then draw(move) end
-    if CONFIG.autoplay then task.spawn(schedulePlay, session, fen, move) end
+    if CONFIG.autoplay then task.spawn(schedulePlay, session, fen, move, token) end
 end
 
 task.spawn(function()
@@ -310,9 +284,8 @@ task.spawn(function()
 end)
 
 local Window = Library:CreateWindow({
-    Title = "RoChess",
+    Title = "SandsRoChess",
     Footer = "game bot",
-    Icon = 95816097006870,
     NotifySide = "Right",
     ShowCustomCursor = true,
 })
@@ -360,15 +333,6 @@ PlayBox:AddToggle("Auto", {
     Default = false,
     Callback = function(v) CONFIG.autoplay = v end,
 })
-PlayBox:AddToggle("Premove", {
-    Text = "Auto premove",
-    Default = false,
-    Tooltip = "Needs autoplay. Skips premoves that lose material.",
-    Callback = function(v)
-        CONFIG.premove = v
-        if not v then state.premove = nil end
-    end,
-})
 PlayBox:AddToggle("Rand", {
     Text = "Randomize delay",
     Default = true,
@@ -387,7 +351,6 @@ PlayBox:AddButton({
     Text = "Move now",
     Func = function()
         state.doneFen = nil
-        state.premove = nil
         cycle()
     end,
 })
@@ -457,6 +420,11 @@ StrengthBox:AddSlider("Press", {
     Tooltip = "Scales noise and blunder live without touching rating",
     Callback = function(v) CONFIG.pressure = v end,
 })
+StrengthBox:AddSlider("Conf", {
+    Text = "Confirm passes", Default = 2, Min = 1, Max = 3, Rounding = 0,
+    Tooltip = "1 is fastest. 2-3 require agreement before showing a move.",
+    Callback = function(v) CONFIG.confirm = v end,
+})
 StrengthBox:AddToggle("Clock", {
     Text = "Clock aware", Default = true,
     Tooltip = "Spends less time when the clock is low",
@@ -486,7 +454,7 @@ LookBox:AddSlider("ArrowA", {
 
 local InfoBox = Tabs.Info:AddGroupbox({ Side = "Left", Name = "Status", IconName = "activity" })
 Options.Status = InfoBox:AddLabel("Idle")
-InfoBox:AddLabel("Move, eval, depth and nodes appear here.", true)
+InfoBox:AddLabel("Nothing is shown until two searches agree. A trailing ? means it never settled.", true)
 InfoBox:AddDivider()
 InfoBox:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
 
@@ -497,7 +465,7 @@ end)
 
 say("Armed — preset Club")
 Library:Notify({
-    Title = "RoChess",
+    Title = "SandsRoChess",
     Description = "K toggles the menu. H hint, G autoplay.",
     Time = 6,
 })
