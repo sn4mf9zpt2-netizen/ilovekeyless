@@ -1,0 +1,503 @@
+local PLACE = 130878180532794
+local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local Options = Library.Options
+
+local RS = game:GetService("ReplicatedStorage")
+local WS = game:GetService("Workspace")
+
+local CONFIG = {
+    rating      = 2200,
+    depth       = 16,
+    think       = 1.2,
+    maxThink    = 1.5,
+    noise       = 0.05,
+    blunder     = 0.02,
+    pressure    = 0,
+    clockAware  = true,
+    premoveMargin = 200,
+    hints       = true,
+    autoplay    = false,
+    premove     = false,
+    randomize   = true,
+    minDelay    = 0.5,
+    maxDelay    = 1.5,
+    book        = true,
+    clearIdle   = true,
+    fromColor   = Color3.fromRGB(126, 217, 87),
+    toColor     = Color3.fromRGB(255, 196, 61),
+    alpha       = 0.5,
+    arrow       = 0.12,
+}
+
+if game.PlaceId ~= PLACE then
+    Library:Notify({ Title = "Wrong game", Description = "Join RoChess first.", Time = 5 })
+end
+
+local Engine = require(RS:WaitForChild("Chess"):WaitForChild("Engine"))
+local App    = require(RS:WaitForChild("ChessClient"):WaitForChild("App"))
+local Bot    = require(RS:WaitForChild("Chess"):WaitForChild("Bot"))
+
+local IDS = { from = "v-hint-from", to = "v-hint-to", arrow = "v-hint-arrow" }
+
+local state = {
+    running = true, busy = false, board = nil, doneFen = nil, move = nil,
+    errAt = 0, spaceTried = false, premove = nil, premoveBusy = false, lastSay = nil,
+}
+
+local function idxOf(name, useSq)
+    if useSq then
+        return Engine.algToSq and Engine.algToSq(name)
+    end
+    return Engine.algToIndex64(name)
+end
+
+local function delayFor()
+    local lo = math.max(0.5, CONFIG.minDelay)
+    if not CONFIG.randomize then return lo end
+    local hi = math.max(lo, CONFIG.maxDelay)
+    return lo + math.random() * (hi - lo)
+end
+
+local function budgetFor(session)
+    local base = math.min(CONFIG.think, CONFIG.maxThink)
+    if not CONFIG.clockAware then return base end
+    local clocks = session.clocks
+    local left = clocks and clocks[session.myColor]
+    if type(left) ~= "number" then return base end
+    local started = session.turnStart
+    if type(started) == "number" then
+        left = left - (WS:GetServerTimeNow() - started) * 1000
+    end
+    left = math.max(0, left) / 1000
+    return math.clamp(left / 18, 0.15, base)
+end
+
+local function botThink(session, cancelled, budget)
+    local opts = {
+        rating  = CONFIG.rating,
+        depth   = CONFIG.depth,
+        time    = budget or budgetFor(session),
+        noise   = CONFIG.noise,
+        blunder = CONFIG.blunder,
+        noBook  = not CONFIG.book,
+    }
+    local ok, uci, info = pcall(Bot.think, session.startFen or Engine.START_FEN,
+        table.clone(session.ucis or {}), opts,
+        { cancelled = cancelled, noBook = not CONFIG.book, pressure = CONFIG.pressure })
+    if ok and type(uci) == "string" then return uci, info end
+    return nil, nil, (not ok) and uci or nil
+end
+
+local function say(text)
+    if text == state.lastSay then return end
+    state.lastSay = text
+    if Options.Status then Options.Status:SetText(text) end
+end
+
+local function hintColor(key, fallback)
+    local o = Options[key]
+    return (o and o.Value) or fallback
+end
+
+local function clearHints()
+    local b = state.board
+    if not b then return end
+    pcall(function()
+        b:setArrow(IDS.arrow, nil)
+        b:setTint(IDS.from, nil)
+        b:setTint(IDS.to, nil)
+    end)
+end
+
+local function draw(uci)
+    local b = state.board
+    if not b or type(uci) ~= "string" then return false end
+    local fromName, toName = uci:sub(1, 2), uci:sub(3, 4)
+    local cFrom = hintColor("HintFrom", CONFIG.fromColor)
+    local cTo = hintColor("HintTo", CONFIG.toColor)
+
+    local function paint(useSq)
+        local f, t = idxOf(fromName, useSq), idxOf(toName, useSq)
+        if not f or not t then return false end
+        return pcall(function()
+            b:setTint(IDS.from, f, cFrom, CONFIG.alpha)
+            b:setTint(IDS.to, t, cTo, CONFIG.alpha)
+            b:setArrow(IDS.arrow, f, t, cFrom, CONFIG.arrow)
+        end)
+    end
+
+    if paint(state.spaceTried) then
+        if state.spaceTried or not b.arrows or b.arrows[IDS.arrow] then return true end
+    end
+    if not state.spaceTried and paint(true) then
+        state.spaceTried = true
+        return true
+    end
+    return false
+end
+
+local function fire(session, fen, uci)
+    if App.session ~= session or not session.engine then return end
+    if session.engine:getFen() ~= fen or not session:isMyTurn() then return end
+
+    local resolved = session.engine:moveFromUci(uci)
+    if not resolved or resolved == 0 then
+        say("Invalid " .. uci)
+        return
+    end
+
+    local f = idxOf(uci:sub(1, 2), state.spaceTried)
+    local t = idxOf(uci:sub(3, 4), state.spaceTried)
+    if not f or not t then
+        say("Bad index " .. uci)
+        return
+    end
+
+    local promo = ({ q = 5, r = 4, b = 3, n = 2 })[uci:sub(5, 5)] or 0
+
+    local ok, res = pcall(function() return App.onBoardMove(f, t, promo, false) end)
+    if ok and res == true then
+        say("Played " .. uci)
+        return
+    end
+    local ok2, res2 = pcall(function() return App.onBoardMove(f, t, promo, true) end)
+    if ok2 and res2 == true then
+        say("Played " .. uci)
+    else
+        say("Rejected " .. uci .. " | " .. tostring(ok and res or res2))
+    end
+end
+
+local function schedulePlay(session, fen, uci)
+    task.wait(delayFor())
+    if App.session ~= session or not session.engine then return end
+    if session.engine:getFen() ~= fen or not session:isMyTurn() then return end
+    fire(session, fen, uci)
+end
+
+local function buildPremove(session, fen)
+    local reply = botThink(session, function()
+        return App.session ~= session or session:isMyTurn()
+    end, 0.8)
+    if not reply then return end
+
+    local pos = Engine.new(fen)
+    local mv = pos:moveFromUci(reply)
+    if not mv or mv == 0 then return end
+
+    local ucis = table.clone(session.ucis or {})
+    ucis[#ucis + 1] = reply
+
+    local ok, mine = pcall(Bot.think, session.startFen or Engine.START_FEN, ucis, {
+        rating = CONFIG.rating, depth = CONFIG.depth, time = 0.8,
+        noise = CONFIG.noise, blunder = CONFIG.blunder, noBook = not CONFIG.book,
+    }, { noBook = not CONFIG.book, pressure = CONFIG.pressure })
+    if not ok or type(mine) ~= "string" then return end
+
+    local lossOk, loss = pcall(Bot.materialLoss, session.startFen or Engine.START_FEN, ucis, mine)
+    if lossOk and type(loss) == "number" and math.abs(loss) > CONFIG.premoveMargin then
+        say("Premove skipped: " .. mine)
+        return
+    end
+
+    state.premove = mine
+    say("Premove: " .. mine)
+end
+
+local function cycle()
+    if not state.running then return end
+    local session = App.session
+    if not session or not session.engine then return end
+
+    if App.board ~= state.board then
+        state.board = App.board
+        clearHints()
+        pcall(Bot.clearTT)
+        state.doneFen, state.move, state.premove = nil, nil, nil
+    end
+    if not state.board then return end
+
+    if session.over then
+        clearHints()
+        state.premove = nil
+        say("Game over")
+        return
+    end
+
+    if session.viewPly ~= #(session.ucis or {}) then
+        if CONFIG.clearIdle then clearHints() end
+        say("Reviewing")
+        return
+    end
+
+    local fen = session.engine:getFen()
+
+    if not session:isMyTurn() then
+        if CONFIG.clearIdle then clearHints() end
+        if CONFIG.premove and CONFIG.autoplay and not state.premove and not state.premoveBusy then
+            state.premoveBusy = true
+            say("Predicting")
+            task.spawn(function()
+                local ok, err = pcall(buildPremove, session, fen)
+                state.premoveBusy = false
+                if not ok then warn("[chess] premove " .. tostring(err)) end
+            end)
+        elseif not state.premove then
+            say("Waiting")
+        end
+        return
+    end
+
+    if state.busy then return end
+
+    if fen == state.doneFen then
+        if CONFIG.hints and state.move and not (state.board.arrows and state.board.arrows[IDS.arrow]) then
+            draw(state.move)
+        end
+        return
+    end
+
+    state.doneFen = fen
+    state.move = nil
+
+    if CONFIG.premove and CONFIG.autoplay and state.premove then
+        local pm = state.premove
+        state.premove = nil
+        local mv = session.engine:moveFromUci(pm)
+        if mv and mv ~= 0 then
+            state.move = pm
+            say("Premove " .. pm)
+            if CONFIG.hints then draw(pm) end
+            task.spawn(fire, session, fen, pm)
+            return
+        end
+    end
+    state.premove = nil
+
+    state.busy = true
+    local move, info, err = botThink(session, function()
+        return App.session ~= session or session.engine:getFen() ~= fen
+    end)
+    state.busy = false
+
+    if not move then
+        if err then say("Engine error: " .. tostring(err)) end
+        return
+    end
+    if App.session ~= session or session.engine:getFen() ~= fen then return end
+
+    state.move = move
+    if info and info.score then
+        say(string.format("%s  (%+.2f)  d%d  %dn", move, info.score / 100, info.depth or 0, info.nodes or 0))
+    else
+        say(move)
+    end
+    if CONFIG.hints then draw(move) end
+    if CONFIG.autoplay then task.spawn(schedulePlay, session, fen, move) end
+end
+
+task.spawn(function()
+    while state.running do
+        task.wait(0.2)
+        local ok, err = pcall(cycle)
+        if not ok and os.clock() - state.errAt > 3 then
+            state.errAt = os.clock()
+            warn("[chess] " .. tostring(err))
+        end
+    end
+end)
+
+local Window = Library:CreateWindow({
+    Title = "RoChess",
+    Footer = "game bot",
+    Icon = 95816097006870,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+})
+
+local Tabs = {
+    Main   = Window:AddTab("Main", "play"),
+    Engine = Window:AddTab("Engine", "cpu"),
+    Look   = Window:AddTab("Visuals", "palette"),
+    Info   = Window:AddTab("Info", "info"),
+}
+
+local PRESETS = {
+    Novice = { 800,  6,  0.4, 0.6, 0.35, 0.25 },
+    Casual = { 1500, 10, 0.6, 0.8, 0.15, 0.10 },
+    Club   = { 2200, 16, 1.2, 1.5, 0.05, 0.02 },
+    Expert = { 2700, 22, 1.6, 2.0, 0.02, 0.005 },
+    Strong = { 3000, 30, 2.0, 2.5, 0,    0 },
+}
+
+local function applyPreset(name)
+    local p = PRESETS[name]
+    if not p then return end
+    Options.Rating:SetValue(p[1])
+    Options.Depth:SetValue(p[2])
+    Options.Think:SetValue(p[3])
+    Options.MaxT:SetValue(p[4])
+    Options.Noise:SetValue(p[5])
+    Options.Blunder:SetValue(p[6])
+end
+
+local PlayBox = Tabs.Main:AddGroupbox({ Side = "Left", Name = "Control", IconName = "sliders-horizontal" })
+PlayBox:AddDropdown("Preset", {
+    Values = { "Novice", "Casual", "Club", "Expert", "Strong" },
+    Default = "Club",
+    Text = "Strength preset",
+    Callback = applyPreset,
+})
+PlayBox:AddToggle("Hints", {
+    Text = "Highlight best move",
+    Default = true,
+    Callback = function(v) CONFIG.hints = v end,
+})
+PlayBox:AddToggle("Auto", {
+    Text = "Full autoplay",
+    Default = false,
+    Callback = function(v) CONFIG.autoplay = v end,
+})
+PlayBox:AddToggle("Premove", {
+    Text = "Auto premove",
+    Default = false,
+    Tooltip = "Needs autoplay. Skips premoves that lose material.",
+    Callback = function(v)
+        CONFIG.premove = v
+        if not v then state.premove = nil end
+    end,
+})
+PlayBox:AddToggle("Rand", {
+    Text = "Randomize delay",
+    Default = true,
+    Callback = function(v) CONFIG.randomize = v end,
+})
+PlayBox:AddSlider("MinD", {
+    Text = "Min delay", Default = 0.5, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) CONFIG.minDelay = math.max(0.5, v) end,
+})
+PlayBox:AddSlider("MaxD", {
+    Text = "Max delay", Default = 1.5, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) CONFIG.maxDelay = math.max(0.5, v) end,
+})
+PlayBox:AddDivider()
+PlayBox:AddButton({
+    Text = "Move now",
+    Func = function()
+        state.doneFen = nil
+        state.premove = nil
+        cycle()
+    end,
+})
+PlayBox:AddButton({ Text = "Clear highlights", Func = clearHints })
+
+local KeyBox = Tabs.Main:AddGroupbox({ Side = "Right", Name = "Keybinds", IconName = "keyboard" })
+KeyBox:AddLabel("Hint now"):AddKeyPicker("HintKey", {
+    Default = "H", Mode = "Press",
+    Callback = function()
+        state.doneFen = nil
+        cycle()
+    end,
+})
+KeyBox:AddLabel("Toggle autoplay"):AddKeyPicker("AutoKey", {
+    Default = "G", Mode = "Press",
+    Callback = function() Options.Auto:SetValue(not Options.Auto.Value) end,
+})
+KeyBox:AddToggle("ClearIdle", {
+    Text = "Clear hints when not my turn",
+    Default = true,
+    Callback = function(v) CONFIG.clearIdle = v end,
+})
+KeyBox:AddDivider()
+KeyBox:AddLabel("Menu keybind"):AddKeyPicker("MenuKeybind", {
+    Default = "K",
+    NoUI = true,
+    Text = "Toggle menu",
+})
+Library.ToggleKeybind = Options.MenuKeybind
+KeyBox:AddButton({
+    Text = "Open keybind list",
+    Func = function()
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = not Library.KeybindFrame.Visible
+        end
+    end,
+})
+
+local StrengthBox = Tabs.Engine:AddGroupbox({ Side = "Left", Name = "Bot", IconName = "search" })
+StrengthBox:AddSlider("Rating", {
+    Text = "Bot rating", Default = 2200, Min = 400, Max = 3000, Rounding = 0,
+    Tooltip = "Below 500 the module turns its quiescence off",
+    Callback = function(v) CONFIG.rating = v end,
+})
+StrengthBox:AddSlider("Depth", {
+    Text = "Max depth", Default = 16, Min = 2, Max = 30, Rounding = 0,
+    Callback = function(v) CONFIG.depth = v end,
+})
+StrengthBox:AddSlider("Think", {
+    Text = "Think time", Default = 1.2, Min = 0.2, Max = 5, Rounding = 1, Suffix = "s",
+    Callback = function(v) CONFIG.think = v end,
+})
+StrengthBox:AddSlider("MaxT", {
+    Text = "Max think time", Default = 1.5, Min = 0.2, Max = 5, Rounding = 1, Suffix = "s",
+    Callback = function(v) CONFIG.maxThink = v end,
+})
+StrengthBox:AddSlider("Noise", {
+    Text = "Move noise", Default = 0.05, Min = 0, Max = 1, Rounding = 2,
+    Callback = function(v) CONFIG.noise = v end,
+})
+StrengthBox:AddSlider("Blunder", {
+    Text = "Blunder chance", Default = 0.02, Min = 0, Max = 1, Rounding = 2,
+    Callback = function(v) CONFIG.blunder = v end,
+})
+StrengthBox:AddSlider("Press", {
+    Text = "Pressure", Default = 0, Min = 0, Max = 1, Rounding = 2,
+    Tooltip = "Scales noise and blunder live without touching rating",
+    Callback = function(v) CONFIG.pressure = v end,
+})
+StrengthBox:AddToggle("Clock", {
+    Text = "Clock aware", Default = true,
+    Tooltip = "Spends less time when the clock is low",
+    Callback = function(v) CONFIG.clockAware = v end,
+})
+StrengthBox:AddToggle("Book", {
+    Text = "Opening book", Default = true,
+    Callback = function(v) CONFIG.book = v end,
+})
+StrengthBox:AddButton({ Text = "Clear hash table", Func = function() pcall(Bot.clearTT) end })
+
+local LookBox = Tabs.Look:AddGroupbox({ Side = "Left", Name = "Hint style", IconName = "palette" })
+LookBox:AddLabel("Piece square"):AddColorPicker("HintFrom", {
+    Default = CONFIG.fromColor, Title = "Piece square",
+})
+LookBox:AddLabel("Target square"):AddColorPicker("HintTo", {
+    Default = CONFIG.toColor, Title = "Target square",
+})
+LookBox:AddSlider("Alpha", {
+    Text = "Fill opacity", Default = 0.5, Min = 0.1, Max = 1, Rounding = 2,
+    Callback = function(v) CONFIG.alpha = v end,
+})
+LookBox:AddSlider("ArrowA", {
+    Text = "Arrow opacity", Default = 0.12, Min = 0, Max = 0.6, Rounding = 2,
+    Callback = function(v) CONFIG.arrow = v end,
+})
+
+local InfoBox = Tabs.Info:AddGroupbox({ Side = "Left", Name = "Status", IconName = "activity" })
+Options.Status = InfoBox:AddLabel("Idle")
+InfoBox:AddLabel("Move, eval, depth and nodes appear here.", true)
+InfoBox:AddDivider()
+InfoBox:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
+
+Library:OnUnload(function()
+    state.running = false
+    clearHints()
+end)
+
+say("Armed — preset Club")
+Library:Notify({
+    Title = "RoChess",
+    Description = "K toggles the menu. H hint, G autoplay.",
+    Time = 6,
+})
